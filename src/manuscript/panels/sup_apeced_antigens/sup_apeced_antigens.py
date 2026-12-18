@@ -1,0 +1,171 @@
+from pathlib import Path
+import math
+
+import polars as pl
+from matplotlib.axes import Axes
+
+from src.common.paths import PROJECT_ROOT
+from src.common.feratures.visualization.heatmap.heatmap import Heatmap
+from src.common.feratures.visualization.heatmap.types.heatmap_data import HeatmapData
+from src.manuscript.figures.layout.panel_layout import PanelLayout
+from src.manuscript.shared.config.dataset_labels import DATASET_LABELS
+from src.manuscript.shared.config.image_config import DPI, FONT_SIZE, X_AXIS_SIZE
+from src.manuscript.shared.fig.fig import create_figure, save_svg
+
+
+ANTIGENS_FILE = PROJECT_ROOT / "data/mtec_high/derived_data/tsa_expression/aps1_known_antigens/standardized/aps1_antigens.csv"
+
+RAT_DATASET = "rat_mtec_high"
+STATS = ["log2_fold_change", "p_val", "p_adj"]
+
+P_THRESHOLD = 0.05
+FDR_THRESHOLD = 0.05
+
+def _prepare_data() -> pl.DataFrame:
+    data = pl.read_csv(ANTIGENS_FILE, schema_overrides={"ortholog_id": pl.String}, null_values=["NA", "NaN", ""]).with_columns(pl.col(STATS).cast(pl.Float64, strict=False))
+
+
+    # Keep every measured rat gene with a finite fold change.
+    # gene_symbol_right preserves distinct rat genes, e.g. Mageb2 and Mageb7.
+    rat = (
+        data.filter(
+            pl.col("dataset_id") == RAT_DATASET,
+            pl.col("log2_fold_change").is_finite(),
+        )
+        .select(
+            pl.col("gene_symbol_right").alias("rat_gene"),
+            "ortholog_id",
+            "dataset_id",
+            *STATS,
+        )
+        .sort("log2_fold_change", "rat_gene")
+        .with_row_index("rank", offset=1)
+        .with_columns(
+            pl.format("{}: {}", pl.col("rank"), pl.col("rat_gene"))
+            .alias("row_label")
+        )
+        .drop("rank")
+    )
+
+    mouse_ids = [
+        dataset_id
+        for dataset_id in DATASET_LABELS
+        if dataset_id != RAT_DATASET
+    ]
+
+    # Match mouse measurements only to retained rat orthologs.
+    # Missing mouse measurements remain null.
+    mice = (
+        rat.select("rat_gene", "ortholog_id", "row_label")
+        .join(pl.DataFrame({"dataset_id": mouse_ids}), how="cross")
+        .join(
+            data.filter(pl.col("dataset_id").is_in(mouse_ids))
+            .select("ortholog_id", "dataset_id", *STATS),
+            on=["ortholog_id", "dataset_id"],
+            how="left",
+            validate="m:1",
+        )
+    )
+
+    return pl.concat([rat, mice.select(rat.columns)])
+
+
+def _draw_heatmap(ax: Axes, data: pl.DataFrame) -> None:
+    heatmap = Heatmap(
+        ax,
+        HeatmapData(
+            data=data,
+            value_col="log2_fold_change",
+            col_col="dataset_id",
+            row_col="row_label",
+        ),
+    )
+
+    # Existing manuscript dataset order: rat first, followed by mice.
+    heatmap.show_col_labels(
+        labels=DATASET_LABELS,
+        rotation=60,
+    )
+
+    # Remove internal ranking prefixes while retaining rat FC ordering.
+    ax.set_yticks(
+        range(len(heatmap.row_labels)),
+        [label.split(": ", 1)[1] for label in heatmap.row_labels],
+        fontsize=FONT_SIZE,
+        fontstyle="italic",
+    )
+
+    for label in ax.get_xticklabels():
+        label.set_fontsize(X_AXIS_SIZE)
+        label.set_ha("left")
+        label.set_rotation_mode("anchor")
+
+    # Symmetric color scale centered at zero.
+    limit = max(
+        1,
+        math.ceil(
+            data.filter(pl.col("log2_fold_change").is_finite())
+            ["log2_fold_change"].abs().max()
+        ),
+    )
+
+    heatmap.configure_color_scale(
+        vmin=-limit,
+        vmax=limit,
+        tick=1,
+    )
+
+    # * = nominal p < 0.05
+    # dagger = adjusted p < 0.05
+    heatmap.show_significance(
+        value_threshold=0,
+        p_value_col="p_val",
+        fdr_col="p_adj",
+        p_threshold=P_THRESHOLD,
+        fdr_threshold=FDR_THRESHOLD,
+    )
+
+    # Keep significance markers readable on dark cells.
+    for text in ax.texts:
+        col, row = text.get_position()
+        value = heatmap.matrix[int(row), int(col)]
+
+        r, g, b, _ = heatmap.image.cmap(heatmap.image.norm(value))
+        luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+        text.set_color("white" if luminance < 0.5 else "black")
+        text.set_fontsize(FONT_SIZE)
+
+    heatmap.show_significance_legend()
+    heatmap.show_color_bar(r"log$_2$ fold change", size=0.35)
+    heatmap.show_na_legend()
+
+
+def create_sup_apeced_antigens(layout: PanelLayout,output_file: Path) -> Path:
+    data = _prepare_data()
+
+    fig = create_figure(
+        width_mm=layout.width,
+        height_mm=layout.height,
+        dpi=DPI,
+    )
+
+    ax = fig.add_axes((0.20, 0.07, 0.63, 0.84))
+
+    _draw_heatmap(ax, data)
+
+    return save_svg(fig, output_file, tight=False)
+
+
+if __name__ == "__main__":
+    create_sup_apeced_antigens(
+        layout=PanelLayout(
+            name="",
+            x=0,
+            y=0,
+            width=145,
+            height=245,
+        ),
+        output_file=(PROJECT_ROOT / "manuscript_figures/panels/autogenerated/sup_apeced_antigens.svg"
+        ),
+    )
